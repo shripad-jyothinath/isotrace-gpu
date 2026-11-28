@@ -115,6 +115,22 @@ These projects overlap with GPU-sharing measurement; IsoTrace currently offers
 a small, local paired-run harness, not a new GPU partitioning technique or a
 validated benchmark suite.
 
+## Fresh-session DeepSeek review
+
+`tools/deepseek_review.py` starts a new, read-only review each time it runs. It
+opens a new Lacuna MCP session, exposes repository listing/reading/search and
+read-only Git inspection, then calls DeepSeek V4.1 Flash (`deepseek-flash`). It
+does not reuse chat history or modify project files.
+
+```bash
+uv run --with-requirements tools/requirements-review.txt \
+  python tools/deepseek_review.py --root .
+```
+
+Set `DEEPSEEK_API_KEY` in the process environment before running. The key is
+not stored in this repository. Review output goes to standard output; each run
+is a fresh API conversation and fresh Lacuna MCP connection.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
