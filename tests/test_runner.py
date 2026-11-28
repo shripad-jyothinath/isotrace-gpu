@@ -34,5 +34,6 @@ def test_corun_captures_large_output_and_emits_pairs(tmp_path) -> None:
     assert len(records) == 2
     assert {record["condition"] for record in records} == {"baseline", "concurrent"}
     assert records[0]["pair_id"] == records[1]["pair_id"]
-    assert records[1]["contender_return_code"] == 0
-    assert len(records[1]["contender_stdout_tail"]) <= 1000
+    concurrent_rec = next(r for r in records if r["condition"] == "concurrent")
+    assert concurrent_rec["contender_return_code"] == 0
+    assert len(concurrent_rec["contender_stdout_tail"]) <= 1000
