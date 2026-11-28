@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from .report import load_records, summarize
+from .report import load_records, paired_slowdown, summarize
 from .runner import load_experiment, run_experiment
 
 
@@ -24,7 +24,8 @@ def main() -> None:
         records = run_experiment(experiment, arguments.output)
         print(json.dumps({"written": str(arguments.output), "observations": len(records)}, indent=2))
     else:
-        print(json.dumps(summarize(load_records(arguments.results)), indent=2, sort_keys=True))
+        records = load_records(arguments.results)
+        print(json.dumps({"conditions": summarize(records), "paired_slowdown": paired_slowdown(records)}, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -21,3 +21,18 @@ def test_rejects_empty_command() -> None:
         assert "non-empty" in str(exc)
     else:
         raise AssertionError("empty commands must not be accepted")
+
+
+def test_corun_captures_large_output_and_emits_pairs(tmp_path) -> None:
+    config = tmp_path / "experiment.json"
+    config.write_text(json.dumps({
+        "name": "pair", "command": [sys.executable, "-c", "print('v' * 100000)"],
+        "contender": [sys.executable, "-c", "print('c' * 100000)"],
+        "repetitions": 1, "warmups": 0, "seed": 17,
+    }))
+    records = run_experiment(load_experiment(config), tmp_path / "pairs.jsonl")
+    assert len(records) == 2
+    assert {record["condition"] for record in records} == {"baseline", "concurrent"}
+    assert records[0]["pair_id"] == records[1]["pair_id"]
+    assert records[1]["contender_return_code"] == 0
+    assert len(records[1]["contender_stdout_tail"]) <= 1000

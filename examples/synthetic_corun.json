@@ -4,6 +4,7 @@
   "command": ["python3", "examples/workloads/synthetic.py", "--seconds", "1"],
   "contender": ["python3", "examples/workloads/synthetic.py", "--seconds", "3"],
   "sampling_interval_ms": 100,
+  "seed": 17,
   "warmups": 0,
   "repetitions": 2
 }

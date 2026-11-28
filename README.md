@@ -67,6 +67,7 @@ harness does not configure or verify MPS, MIG, or device visibility.
   "command": ["python3", "examples/workloads/synthetic.py", "--seconds", "2"],
   "contender": ["python3", "examples/workloads/synthetic.py", "--seconds", "4"],
   "sampling_interval_ms": 100,
+  "seed": 17,
   "warmups": 0,
   "repetitions": 3
 }
@@ -77,8 +78,13 @@ or memory-bandwidth measurements. Sampling can miss short bursts and adds some
 measurement overhead. Compare against runs with telemetry disabled or at a
 coarser interval when quantifying that overhead.
 
-Results are JSON Lines and retain the command, latency, exit status, truncated
-standard output/error, and before/after aggregate telemetry. Treat outputs as
+Results are JSON Lines and retain schema version, run and pair IDs, condition
+order, command, latency, exit status, truncated output, environment basics,
+and telemetry. Output streams go to temporary files during concurrent runs so
+large child output cannot block a workload. The summary reports a geometric
+mean paired slowdown and bootstrap interval for successful pairs; p95 is
+withheld below 20 observations. These are pilot statistics, not a power
+analysis. Treat outputs as
 research records: do not commit sensitive prompts, credentials, identifiers,
 or data.
 
@@ -93,11 +99,21 @@ or data.
 
 ## Project status
 
-`0.2.0` adds paired concurrent victim/contender execution and optional NVML
-time-series telemetry. It remains a measurement prototype; it does not
+`0.3.0` adds seeded condition order, pair IDs and paired slowdown summaries,
+bounded p95 reporting, and safer concurrent output capture. It remains a
+measurement prototype; it does not
 establish confidentiality or isolation guarantees. Planned work includes an
 optional serving-adapter interface, randomized trial manifests, statistical
 confidence intervals, and reproducible environment capture.
+
+## Related work
+
+MIGPerf benchmarks deep-learning workloads across MIG profiles and compares
+MIG/MPS behavior ([paper](https://lacuna.tiptreesystems.com/work/migperf-a-comprehensive-benchmark-for-deep-learning-training/version/art_cd9de4bb797f450da500f1ecb1cb62e4)).
+MISO studies performance prediction across MPS and MIG ([paper](https://lacuna.tiptreesystems.com/work/miso-exploiting-multi-instance-gpu-capability/version/art_db107ab896654d77ae54332220dade4c)).
+These projects overlap with GPU-sharing measurement; IsoTrace currently offers
+a small, local paired-run harness, not a new GPU partitioning technique or a
+validated benchmark suite.
 
 ## License
 
