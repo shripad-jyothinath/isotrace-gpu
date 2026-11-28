@@ -29,17 +29,17 @@ def summarize(records: Iterable[dict[str, object]]) -> dict[str, dict[str, float
     groups: dict[str, list[float]] = defaultdict(list)
     failures: dict[str, int] = defaultdict(int)
     for record in records:
-        mode = str(record["mode"])
-        groups[mode].append(float(record["elapsed_ms"]))
-        failures[mode] += int(record["return_code"] != 0)
+        key = f"{record['mode']} / {record.get('condition', 'unspecified')}"
+        groups[key].append(float(record["elapsed_ms"]))
+        failures[key] += int(record["return_code"] != 0)
     return {
-        mode: {
+        key: {
             "samples": len(values),
-            "failures": failures[mode],
+            "failures": failures[key],
             "median_ms": round(median(values), 3),
             "p95_ms": round(percentile(values, 0.95), 3),
             "min_ms": round(min(values), 3),
             "max_ms": round(max(values), 3),
         }
-        for mode, values in sorted(groups.items())
+        for key, values in sorted(groups.items())
     }

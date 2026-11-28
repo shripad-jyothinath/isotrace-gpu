@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "isotrace-gpu"
-version = "0.1.0"
+version = "0.2.0"
 description = "Defensive isolation-regression measurements for self-owned GPU workloads"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
-authors = [{name = "IsoTrace-GPU contributors"}]
+authors = [{name = "Shripad"}]
+
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Science/Research",
@@ -17,6 +18,9 @@ classifiers = [
   "Programming Language :: Python :: 3",
   "Topic :: Security",
 ]
+
+[project.optional-dependencies]
+nvml = ["nvidia-ml-py>=12"]
 
 [project.scripts]
 isotrace = "isotrace.cli:main"

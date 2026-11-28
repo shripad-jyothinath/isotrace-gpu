@@ -7,7 +7,8 @@ question without claiming a vulnerability up front: how do authorized,
 self-owned workloads behave under different GPU isolation configurations?
 
 It records per-run latency, return status, and optional **aggregate**
-`nvidia-smi` telemetry. It does not inspect GPU memory, collect process data,
+GPU telemetry. In co-run experiments, optional NVML sampling records aggregate
+utilization, allocated memory, power, and temperature during execution. It does not inspect GPU memory, collect process data,
 attempt cross-tenant access, or include fault-injection functionality.
 
 ## Research framing
@@ -34,7 +35,10 @@ isotrace summary results.jsonl
 ```
 
 The included experiment is CPU-only so the project can be tested anywhere.
-When `nvidia-smi` is available, GPU aggregate telemetry is added automatically.
+For time-series telemetry, install `isotrace-gpu[nvml]` on an NVIDIA host.
+Without NVML, co-run measurements still work and record that telemetry is
+unavailable. Existing single-command experiments retain before/after
+`nvidia-smi` snapshots.
 
 ## Experiment format
 
@@ -50,6 +54,28 @@ researcher and is run locally:
   "repetitions": 20
 }
 ```
+
+To compare the victim alone against a concurrent self-owned contender, add
+`contender`. Each repetition emits one baseline record and one co-run record;
+the summary keeps those conditions separate. `mode` is a researcher supplied label; the
+harness does not configure or verify MPS, MIG, or device visibility.
+
+```json
+{
+  "name": "synthetic-co-run",
+  "mode": "researcher-reported-mps",
+  "command": ["python3", "examples/workloads/synthetic.py", "--seconds", "2"],
+  "contender": ["python3", "examples/workloads/synthetic.py", "--seconds", "4"],
+  "sampling_interval_ms": 100,
+  "warmups": 0,
+  "repetitions": 3
+}
+```
+
+Time-series samples are aggregate device readings, not per-process attribution
+or memory-bandwidth measurements. Sampling can miss short bursts and adds some
+measurement overhead. Compare against runs with telemetry disabled or at a
+coarser interval when quantifying that overhead.
 
 Results are JSON Lines and retain the command, latency, exit status, truncated
 standard output/error, and before/after aggregate telemetry. Treat outputs as
@@ -67,7 +93,9 @@ or data.
 
 ## Project status
 
-`0.1.0` is an intentionally conservative scaffold. Planned work includes an
+`0.2.0` adds paired concurrent victim/contender execution and optional NVML
+time-series telemetry. It remains a measurement prototype; it does not
+establish confidentiality or isolation guarantees. Planned work includes an
 optional serving-adapter interface, randomized trial manifests, statistical
 confidence intervals, and reproducible environment capture.
 

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import csv
+import importlib.util
 import shutil
 import subprocess
+import threading
+import time
 from datetime import datetime, timezone
 
 
@@ -26,3 +29,74 @@ def sample_gpu() -> dict[str, object] | None:
         return None
     keys = ["gpu_index", "gpu_name", "gpu_utilization_pct", "memory_utilization_pct", "memory_used_mib", "power_watts", "temperature_c"]
     return {"timestamp_utc": datetime.now(timezone.utc).isoformat(), **dict(zip(keys, (item.strip() for item in row), strict=True))}
+
+
+class GpuSampler:
+    """Collect low-frequency aggregate NVML samples during a co-run.
+
+    NVML exposes utilization, memory allocation, power, and temperature here;
+    it does not provide a portable memory-bandwidth measurement.
+    """
+
+    def __init__(self, interval_seconds: float = 0.1, device_index: int = 0) -> None:
+        self.interval_seconds = interval_seconds
+        self.device_index = device_index
+        self.samples: list[dict[str, object]] = []
+        self.backend = "unavailable"
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._nvml = None
+        if importlib.util.find_spec("pynvml"):
+            try:
+                import pynvml
+                pynvml.nvmlInit()
+                self._nvml = pynvml
+                self.backend = "nvml"
+            except Exception:
+                self._nvml = None
+
+    def start(self) -> None:
+        if self._nvml is None:
+            return
+        self._thread = threading.Thread(target=self._sample_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(1.0, self.interval_seconds * 3))
+        if self._nvml is not None:
+            try:
+                self._nvml.nvmlShutdown()
+            except Exception:
+                pass
+
+    def _sample_loop(self) -> None:
+        try:
+            handle = self._nvml.nvmlDeviceGetHandleByIndex(self.device_index)
+        except Exception:
+            self.backend = "unavailable"
+            return
+        while not self._stop.is_set():
+            try:
+                utilization = self._nvml.nvmlDeviceGetUtilizationRates(handle)
+                memory = self._nvml.nvmlDeviceGetMemoryInfo(handle)
+                self.samples.append({
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    "elapsed_monotonic_ms": round(time.monotonic() * 1000, 3),
+                    "gpu_utilization_pct": utilization.gpu,
+                    "memory_utilization_pct": utilization.memory,
+                    "memory_used_bytes": memory.used,
+                    "power_milliwatts": self._optional_call("nvmlDeviceGetPowerUsage", handle),
+                    "temperature_c": self._optional_call("nvmlDeviceGetTemperature", handle, self._nvml.NVML_TEMPERATURE_GPU),
+                })
+            except Exception:
+                self.backend = "nvml-partial"
+                return
+            self._stop.wait(self.interval_seconds)
+
+    def _optional_call(self, function_name: str, *args: object) -> int | None:
+        try:
+            return int(getattr(self._nvml, function_name)(*args))
+        except Exception:
+            return None
