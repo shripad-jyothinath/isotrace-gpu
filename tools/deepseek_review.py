@@ -24,14 +24,30 @@ SYSTEM = """You are a careful systems research code reviewer in a fresh session.
 
 def inside_root(root: Path, relative: str) -> Path:
     parts = Path(relative).parts
+    if any(part == ".git" for part in parts):
+        raise ValueError("refusing to read Git metadata")
     if any(part.startswith(".env") or any(term in part.lower() for term in ("secret", "credential", "token")) for part in parts):
         raise ValueError("refusing to read a likely secret/credential file")
     candidate = (root / relative).resolve()
     if candidate != root and root not in candidate.parents:
         raise ValueError("path is outside the review root")
-    if candidate.is_dir():
-        raise ValueError("expected a file path")
+    if ".git" in candidate.relative_to(root).parts:
+        raise ValueError("refusing to read Git metadata")
+    if not candidate.is_file():
+        raise ValueError("expected a regular file path")
+    if candidate.stat().st_size > 60000:
+        raise ValueError("file exceeds the 60 KB review limit")
     return candidate
+
+
+def _git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"})
+    return env
+
+
+def _git_command(*args: str) -> list[str]:
+    return ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args]
 
 
 def local_tool_specs() -> list[dict[str, Any]]:
@@ -46,11 +62,12 @@ def local_tool_specs() -> list[dict[str, Any]]:
 def execute_local(name: str, args: dict[str, Any], root: Path) -> str:
     if name == "list_files":
         limit = max(1, min(int(args.get("limit", 300)), 500))
-        result = subprocess.run(["git", "ls-files"], cwd=root, capture_output=True, text=True, check=False)
+        result = subprocess.run(_git_command("ls-files"), cwd=root, env=_git_env(), capture_output=True, text=True, check=False, timeout=20)
         return "\n".join(result.stdout.splitlines()[:limit])
     if name == "read_file":
         path = inside_root(root, str(args["path"]))
-        return path.read_text(encoding="utf-8")[:60000]
+        with path.open("r", encoding="utf-8") as handle:
+            return handle.read(60001)[:60000]
     if name == "search_text":
         query = str(args["query"])
         cmd = ["rg", "-n", "--max-count", "40", "--glob", "!.git/**", "--glob", "!.env*", "--glob", "!*secret*", "--glob", "!*credential*", "--glob", "!*token*"]
@@ -61,8 +78,8 @@ def execute_local(name: str, args: dict[str, Any], root: Path) -> str:
         return (result.stdout or result.stderr)[:12000]
     if name == "git_inspect":
         action = args["action"]
-        commands = {"status": ["git", "status", "--short"], "log": ["git", "log", "-8", "--oneline", "--decorate"], "diff": ["git", "diff", "--stat"]}
-        result = subprocess.run(commands[action], cwd=root, capture_output=True, text=True, check=False, timeout=20)
+        commands = {"status": ("status", "--short"), "log": ("log", "-8", "--oneline", "--decorate"), "diff": ("diff", "--stat")}
+        result = subprocess.run(_git_command(*commands[action]), cwd=root, env=_git_env(), capture_output=True, text=True, check=False, timeout=20)
         return (result.stdout or result.stderr)[:8000]
     raise ValueError(f"unknown local tool: {name}")
 
@@ -139,7 +156,8 @@ def main() -> int:
         print(asyncio.run(review(root, args.question, args.model, args.max_turns)))
     except Exception as exc:
         def describe(error: BaseException) -> str:
-            if isinstance(error, BaseExceptionGroup):
+            exception_group = getattr(__import__("builtins"), "BaseExceptionGroup", ())
+            if exception_group and isinstance(error, exception_group):
                 return "; ".join(describe(item) for item in error.exceptions)
             return f"{type(error).__name__}: {error}"
         print(f"review failed: {describe(exc)}", file=sys.stderr)

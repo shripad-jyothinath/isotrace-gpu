@@ -1,8 +1,8 @@
 {
   "name": "a100-gemm-interference",
   "mode": "researcher-reported",
-  "command": ["python3", "examples/workloads/gpu_workload.py", "--mode", "gemm", "--seconds", "1.0"],
-  "contender": ["python3", "examples/workloads/gpu_workload.py", "--mode", "memory", "--seconds", "2.5"],
+  "command": ["python3", "examples/workloads/gpu_workload.py", "--mode", "gemm", "--iterations", "10"],
+  "contender": ["python3", "examples/workloads/gpu_workload.py", "--mode", "memory", "--iterations", "10"],
   "sampling_interval_ms": 100,
   "seed": 42,
   "warmups": 1,

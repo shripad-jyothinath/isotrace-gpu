@@ -28,7 +28,9 @@ Suggested question:
 ## Quick start
 
 ```bash
-python3 -m pip install -e . pytest
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e . pytest
 pytest -q
 isotrace run examples/safe_cpu_baseline.json --output results.jsonl
 isotrace summary results.jsonl
@@ -64,8 +66,8 @@ harness does not configure or verify MPS, MIG, or device visibility.
 {
   "name": "synthetic-co-run",
   "mode": "researcher-reported-mps",
-  "command": ["python3", "examples/workloads/synthetic.py", "--seconds", "2"],
-  "contender": ["python3", "examples/workloads/synthetic.py", "--seconds", "4"],
+  "command": ["python3", "examples/workloads/synthetic.py", "--iterations", "10000000"],
+  "contender": ["python3", "examples/workloads/synthetic.py", "--iterations", "30000000"],
   "sampling_interval_ms": 100,
   "seed": 17,
   "warmups": 0,
@@ -78,12 +80,18 @@ or memory-bandwidth measurements. Sampling can miss short bursts and adds some
 measurement overhead. Compare against runs with telemetry disabled or at a
 coarser interval when quantifying that overhead.
 
+The included workloads use fixed iteration counts and emit an `isotrace` JSON
+record with `work_units`, `work_elapsed_ms`, and throughput. Paired summaries
+prefer workload time when that record is present; generic commands fall back
+to process elapsed time, which includes startup and setup. The memory workload
+copies between separate buffers. These workload metrics are not GPU-overlap
+proof: process overlap and aggregate utilization remain indirect evidence.
+
 Results are JSON Lines and retain schema version, run and pair IDs, condition
-order, command, latency, exit status, truncated output, environment basics,
-and telemetry. Output streams go to temporary files during concurrent runs so
-large child output cannot block a workload. The summary reports a geometric
-mean paired slowdown and bootstrap interval for successful pairs; p95 is
-withheld below 20 observations. These are pilot statistics, not a power
+order, command, latency, exit status, bounded output tails, environment basics,
+and telemetry. Output streams go to temporary files. The summary reports failed
+pairs separately and suppresses bootstrap intervals below 10 successful pairs;
+p95 is withheld below 100 observations. These are pilot statistics, not a power
 analysis. Treat outputs as
 research records: do not commit sensitive prompts, credentials, identifiers,
 or data.
@@ -99,21 +107,30 @@ or data.
 
 ## Project status
 
-`0.3.0` adds seeded condition order, pair IDs and paired slowdown summaries,
-bounded p95 reporting, and safer concurrent output capture. It remains a
-measurement prototype; it does not
-establish confidentiality or isolation guarantees. Planned work includes an
-optional serving-adapter interface, randomized trial manifests, statistical
-confidence intervals, and reproducible environment capture.
+The current prototype uses seeded condition order, paired IDs, fixed-work
+examples, and best-effort aggregate telemetry. It does not establish
+confidentiality or isolation guarantees, verify MIG/MPS configuration, or
+prove that the measured processes execute overlapping GPU kernels. Its related
+work section is a short orientation rather than a current systematic review;
+the 2026 OpenCode review identified a 2020-era general performance-isolation
+direction as historical context, which should not be used to support a novelty
+claim. Current related work and novelty need a fresh literature search before
+any paper claim.
 
 ## Related work
 
 MIGPerf benchmarks deep-learning workloads across MIG profiles and compares
 MIG/MPS behavior ([paper](https://lacuna.tiptreesystems.com/work/migperf-a-comprehensive-benchmark-for-deep-learning-training/version/art_cd9de4bb797f450da500f1ecb1cb62e4)).
 MISO studies performance prediction across MPS and MIG ([paper](https://lacuna.tiptreesystems.com/work/miso-exploiting-multi-instance-gpu-capability/version/art_db107ab896654d77ae54332220dade4c)).
-These projects overlap with GPU-sharing measurement; IsoTrace currently offers
-a small, local paired-run harness, not a new GPU partitioning technique or a
-validated benchmark suite.
+Recent adjacent work includes 2026 research on token-latency fairness and
+performance isolation for multi-tenant LLM serving
+([paper](https://lacuna.tiptreesystems.com/work/token-latency-fairness-performance-isolation));
+it focuses on serving scheduling and KV-cache policy, unlike this local
+measurement harness, but it is directly relevant to any serving-level framing.
+Both are starting points, not an exhaustive or up-to-date related-work review.
+They overlap with GPU-sharing measurement; IsoTrace currently offers a small,
+local paired-run harness, not a new GPU partitioning technique or a validated
+benchmark suite.
 
 ## Fresh-session DeepSeek review
 

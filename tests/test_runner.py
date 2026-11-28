@@ -1,7 +1,8 @@
 import json
 import sys
+import time
 
-from isotrace.runner import Experiment, load_experiment, run_experiment
+from isotrace.runner import Experiment, _run_concurrent, load_experiment, run_experiment
 
 
 def test_load_and_run_safe_experiment(tmp_path) -> None:
@@ -37,3 +38,20 @@ def test_corun_captures_large_output_and_emits_pairs(tmp_path) -> None:
     concurrent_rec = next(r for r in records if r["condition"] == "concurrent")
     assert concurrent_rec["contender_return_code"] == 0
     assert len(concurrent_rec["contender_stdout_tail"]) <= 1000
+
+
+def test_contender_timeout_preserves_completed_victim_duration() -> None:
+    experiment = Experiment(
+        name="timeout-regression", mode="test",
+        command=[sys.executable, "-c", "import time; time.sleep(.1)"],
+        contender=[sys.executable, "-c", "import time; time.sleep(3)"],
+        repetitions=1, warmups=0, timeout_seconds=1,
+    )
+    started = time.perf_counter()
+    record = _run_concurrent(experiment, 0, False, "test-pair", "victim-first")
+    assert record["elapsed_ms"] < 500
+    assert record["contender_elapsed_ms"] >= 900
+    assert record["victim_timed_out"] is False
+    assert record["contender_timed_out"] is True
+    assert record["timed_out"] is True
+    assert time.perf_counter() - started < 2

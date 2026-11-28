@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import random
+import signal
 import subprocess
 import tempfile
 import time
@@ -75,32 +76,59 @@ def _tail(handle: BinaryIO, limit: int = 1000) -> str:
     return handle.read(limit).decode("utf-8", errors="replace")
 
 
+def _stop_process(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def _workload_metrics(output_tail: str) -> dict[str, object]:
+    for line in reversed(output_tail.splitlines()):
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        metrics = payload.get("isotrace") if isinstance(payload, dict) else None
+        if isinstance(metrics, dict):
+            return {key: metrics[key] for key in ("work_units", "work_elapsed_ms", "throughput") if key in metrics}
+    return {}
+
+
 def _run_single(experiment: Experiment, iteration: int, warmup: bool, pair_id: str) -> dict[str, object]:
     before = sample_gpu()
     started_at = datetime.now(timezone.utc).isoformat()
     started = time.perf_counter()
-    try:
-        completed = subprocess.run(experiment.command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=experiment.timeout_seconds, check=False)
-        elapsed = (time.perf_counter() - started) * 1000
-        return_code, timed_out = completed.returncode, False
-        stdout, stderr = completed.stdout[-1000:].decode(errors="replace"), completed.stderr[-1000:].decode(errors="replace")
-    except subprocess.TimeoutExpired as exc:
-        elapsed = (time.perf_counter() - started) * 1000
-        return_code, timed_out = 124, True
-        stdout = (exc.stdout or b"")[-1000:].decode(errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")[-1000:]
-        stderr = (exc.stderr or b"")[-1000:].decode(errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "")[-1000:]
-    except OSError as exc:
-        elapsed, return_code, timed_out = (time.perf_counter() - started) * 1000, 127, False
-        stdout, stderr = "", str(exc)
+    timed_out = False
+    with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
+        try:
+            process = subprocess.Popen(experiment.command, stdout=out_file, stderr=err_file, start_new_session=True)
+            try:
+                return_code = process.wait(timeout=experiment.timeout_seconds)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _stop_process(process)
+                return_code = 124
+            stdout, stderr = _tail(out_file), _tail(err_file)
+        except OSError as exc:
+            elapsed, return_code = (time.perf_counter() - started) * 1000, 127
+            stdout, stderr = "", str(exc)
+        else:
+            elapsed = (time.perf_counter() - started) * 1000
+    metrics = _workload_metrics(stdout)
     return {
         "schema_version": 1, "run_id": str(uuid.uuid4()), "pair_id": pair_id,
         "experiment": experiment.name, "mode": experiment.mode, "condition": "baseline",
         "iteration": iteration, "warmup": warmup, "condition_order": "baseline-first",
         "command": experiment.command, "started_at_utc": started_at,
         "elapsed_ms": round(elapsed, 3), "return_code": return_code, "timed_out": timed_out,
+        "seed": experiment.seed, **metrics,
         "stdout_tail": stdout, "stderr_tail": stderr,
         "telemetry_before": before, "telemetry_after": sample_gpu(), "telemetry_samples": [],
-        "telemetry_backend": "snapshot-nvidia-smi", "environment": _environment(),
+        "telemetry_backend": "snapshot-nvidia-smi" if before is not None else "unavailable", "environment": _environment(),
         "isolation_mode_verified": False,
     }
 
@@ -110,61 +138,86 @@ def _run_concurrent(experiment: Experiment, iteration: int, warmup: bool, pair_i
     sampler = GpuSampler(experiment.sampling_interval_ms / 1000)
     with tempfile.TemporaryFile() as victim_out, tempfile.TemporaryFile() as victim_err, tempfile.TemporaryFile() as contender_out, tempfile.TemporaryFile() as contender_err:
         victim = contender = None
+        starts: dict[str, float] = {}
+        starts_utc: dict[str, str] = {}
+        ends: dict[str, float] = {}
+        codes: dict[str, int] = {}
+        timeouts: set[str] = set()
+        errors: list[str] = []
         try:
             sampler.start()
             first_command, second_command = (experiment.contender, experiment.command) if order == "contender-first" else (experiment.command, experiment.contender)
-            first_start = time.perf_counter()
-            first_utc = datetime.now(timezone.utc).isoformat()
-            first_proc = subprocess.Popen(first_command, stdout=contender_out if first_command is experiment.contender else victim_out, stderr=contender_err if first_command is experiment.contender else victim_err)
-            if first_command is experiment.contender:
-                contender, contender_started, contender_started_utc = first_proc, first_start, first_utc
-            else:
-                victim, victim_started, victim_started_utc = first_proc, first_start, first_utc
-            second_start = time.perf_counter()
-            second_utc = datetime.now(timezone.utc).isoformat()
-            second_proc = subprocess.Popen(second_command, stdout=contender_out if second_command is experiment.contender else victim_out, stderr=contender_err if second_command is experiment.contender else victim_err)
-            if second_command is experiment.contender:
-                contender, contender_started, contender_started_utc = second_proc, second_start, second_utc
-            else:
-                victim, victim_started, victim_started_utc = second_proc, second_start, second_utc
-            victim_code = victim.wait(timeout=experiment.timeout_seconds)
-            victim_ended = time.perf_counter()
-            victim_elapsed = (victim_ended - victim_started) * 1000
-            contender_code = contender.wait(timeout=experiment.timeout_seconds)
-            contender_ended = time.perf_counter()
-            contender_elapsed = (contender_ended - contender_started) * 1000
-            timed_out = False
+            for role, command in (("contender" if first_command is experiment.contender else "victim", first_command),
+                                  ("contender" if second_command is experiment.contender else "victim", second_command)):
+                starts[role] = time.perf_counter()
+                starts_utc[role] = datetime.now(timezone.utc).isoformat()
+                proc = subprocess.Popen(
+                    command,
+                    stdout=contender_out if role == "contender" else victim_out,
+                    stderr=contender_err if role == "contender" else victim_err,
+                    start_new_session=True,
+                )
+                if role == "victim":
+                    victim = proc
+                else:
+                    contender = proc
+            processes = {"victim": victim, "contender": contender}
+            deadlines = {role: starts[role] + experiment.timeout_seconds for role in processes}
+            while len(ends) < len(processes):
+                now = time.perf_counter()
+                for role, proc in processes.items():
+                    if role in ends:
+                        continue
+                    return_code = proc.poll()
+                    if return_code is not None:
+                        ends[role], codes[role] = now, return_code
+                    elif now >= deadlines[role]:
+                        _stop_process(proc)
+                        ends[role], codes[role] = time.perf_counter(), 124
+                        timeouts.add(role)
+                if len(ends) < len(processes):
+                    time.sleep(0.005)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            for process in (victim, contender):
-                if process is not None and process.poll() is None:
-                    process.kill()
-                    process.wait()
-            victim_code = victim.returncode if victim else 127
-            contender_code = contender.returncode if contender else 127
-            victim_started = locals().get("victim_started", time.perf_counter())
-            contender_started = locals().get("contender_started", time.perf_counter())
-            victim_ended = contender_ended = time.perf_counter()
-            victim_elapsed = max(0.0, (victim_ended - victim_started) * 1000)
-            contender_elapsed = max(0.0, (contender_ended - contender_started) * 1000)
-            timed_out = isinstance(exc, subprocess.TimeoutExpired)
-            error = str(exc)
+            errors.append(str(exc))
+            for role, proc in (("victim", victim), ("contender", contender)):
+                if proc is None:
+                    continue
+                if proc.poll() is None:
+                    _stop_process(proc)
+                    timeouts.add(role)
+                ends.setdefault(role, time.perf_counter())
+                codes[role] = proc.returncode if proc.returncode is not None else 127
         finally:
             sampler.stop()
+        now = time.perf_counter()
+        for role in ("victim", "contender"):
+            starts.setdefault(role, now)
+            ends.setdefault(role, now)
+            codes.setdefault(role, 127)
+        victim_elapsed = max(0.0, (ends["victim"] - starts["victim"]) * 1000)
+        contender_elapsed = max(0.0, (ends["contender"] - starts["contender"]) * 1000)
+        victim_stdout, victim_stderr = _tail(victim_out), _tail(victim_err)
+        contender_stdout, contender_stderr = _tail(contender_out), _tail(contender_err)
+        victim_metrics = _workload_metrics(victim_stdout)
+        contender_metrics = _workload_metrics(contender_stdout)
         return {
             "schema_version": 1, "run_id": str(uuid.uuid4()), "pair_id": pair_id,
             "experiment": experiment.name, "mode": experiment.mode, "condition": "concurrent",
             "iteration": iteration, "warmup": warmup, "condition_order": order,
             "command": experiment.command, "contender_command": experiment.contender,
-            "victim_started_at_utc": locals().get("victim_started_utc"),
-            "contender_started_at_utc": locals().get("contender_started_utc"),
-            "victim_window_monotonic_ms": [round(victim_started * 1000, 3), round(victim_ended * 1000, 3)],
-            "contender_window_monotonic_ms": [round(contender_started * 1000, 3), round(contender_ended * 1000, 3)],
-            "overlap_ms": round(max(0.0, min(victim_ended, contender_ended) - max(victim_started, contender_started)) * 1000, 3),
-            "elapsed_ms": round(victim_elapsed, 3), "return_code": victim_code,
-            "contender_elapsed_ms": round(contender_elapsed, 3), "contender_return_code": contender_code,
-            "timed_out": timed_out, "error": locals().get("error"),
-            "stdout_tail": _tail(victim_out), "stderr_tail": _tail(victim_err),
-            "contender_stdout_tail": _tail(contender_out), "contender_stderr_tail": _tail(contender_err),
+            "victim_started_at_utc": starts_utc.get("victim"),
+            "contender_started_at_utc": starts_utc.get("contender"),
+            "victim_window_monotonic_ms": [round(starts["victim"] * 1000, 3), round(ends["victim"] * 1000, 3)],
+            "contender_window_monotonic_ms": [round(starts["contender"] * 1000, 3), round(ends["contender"] * 1000, 3)],
+            "overlap_ms": round(max(0.0, min(ends["victim"], ends["contender"]) - max(starts["victim"], starts["contender"])) * 1000, 3),
+            "elapsed_ms": round(victim_elapsed, 3), "return_code": codes["victim"],
+            "contender_elapsed_ms": round(contender_elapsed, 3), "contender_return_code": codes["contender"],
+            "timed_out": bool(timeouts), "victim_timed_out": "victim" in timeouts,
+            "contender_timed_out": "contender" in timeouts, "error": "; ".join(errors) or None,
+            "seed": experiment.seed, **victim_metrics,
+            "stdout_tail": victim_stdout, "stderr_tail": victim_stderr,
+            "contender_stdout_tail": contender_stdout, "contender_stderr_tail": contender_stderr,
+            "contender_workload_metrics": contender_metrics,
             "telemetry_samples": sampler.samples, "telemetry_backend": sampler.backend,
             "sampling_interval_ms": experiment.sampling_interval_ms, "environment": _environment(),
             "isolation_mode_verified": False,

@@ -1,8 +1,8 @@
 {
   "name": "synthetic-corun-demo",
   "mode": "researcher-reported",
-  "command": ["python3", "examples/workloads/synthetic.py", "--seconds", "1"],
-  "contender": ["python3", "examples/workloads/synthetic.py", "--seconds", "3"],
+  "command": ["python3", "examples/workloads/synthetic.py", "--iterations", "10000000"],
+  "contender": ["python3", "examples/workloads/synthetic.py", "--iterations", "30000000"],
   "sampling_interval_ms": 100,
   "seed": 17,
   "warmups": 0,

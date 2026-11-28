@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import json
 import time
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--seconds", type=float, default=1.0)
+    parser.add_argument("--iterations", type=int, default=10_000_000)
     args = parser.parse_args()
-    deadline = time.monotonic() + max(0.0, args.seconds)
+    if args.iterations < 1:
+        parser.error("--iterations must be >= 1")
+    started = time.perf_counter()
     value = 0
-    while time.monotonic() < deadline:
+    for _ in range(args.iterations):
         value = (value * 1664525 + 1013904223) & 0xFFFFFFFF
-    print(value)
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    print(json.dumps({"isotrace": {"work_units": args.iterations, "work_elapsed_ms": round(elapsed_ms, 3), "throughput": args.iterations / (elapsed_ms / 1000)}, "result": value}))
 
 
 if __name__ == "__main__":
