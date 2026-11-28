@@ -29,7 +29,9 @@ def summarize(records: Iterable[dict[str, object]]) -> dict[str, dict[str, float
     groups: dict[str, list[float]] = defaultdict(list)
     failures: dict[str, int] = defaultdict(int)
     for record in records:
-        key = f"{record['mode']} / {record.get('condition', 'unspecified')}"
+        mode = str(record["mode"])
+        condition = record.get("condition")
+        key = f"{mode} / {condition}" if condition is not None else mode
         groups[key].append(float(record["elapsed_ms"]))
         failures[key] += int(record["return_code"] != 0)
     return {
