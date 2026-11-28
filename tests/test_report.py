@@ -1,8 +1,10 @@
+import math
+
 from isotrace.report import percentile, summarize
 
 
 def test_percentile_interpolates() -> None:
-    assert percentile([1.0, 2.0, 3.0, 4.0], 0.95) == 3.85
+    assert math.isclose(percentile([1.0, 2.0, 3.0, 4.0], 0.95), 3.85)
 
 
 def test_summary_groups_modes_and_failures() -> None:
