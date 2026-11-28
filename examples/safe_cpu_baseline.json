@@ -1,0 +1,7 @@
+{
+  "name": "safe-cpu-baseline",
+  "mode": "process-isolation",
+  "command": ["python3", "-c", "sum(i * i for i in range(250000))"],
+  "warmups": 1,
+  "repetitions": 5
+}
