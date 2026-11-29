@@ -40,7 +40,9 @@ The included experiment is CPU-only so the project can be tested anywhere.
 For time-series telemetry, install `isotrace-gpu[nvml]` on an NVIDIA host.
 Without NVML, co-run measurements still work and record that telemetry is
 unavailable. Existing single-command experiments retain before/after
-`nvidia-smi` snapshots.
+`nvidia-smi` snapshots. The GPU example also requires a PyTorch build with CUDA
+support; it exits with an error if CUDA is unavailable rather than substituting
+a CPU workload.
 
 ## Experiment format
 
@@ -53,7 +55,9 @@ researcher and is run locally:
   "mode": "mig-1g.10gb",
   "command": ["python", "my_owned_workload.py"],
   "warmups": 2,
-  "repetitions": 20
+  "repetitions": 20,
+  "requires_gpu": false,
+  "telemetry_device_index": 0
 }
 ```
 
@@ -81,15 +85,31 @@ measurement overhead. Compare against runs with telemetry disabled or at a
 coarser interval when quantifying that overhead.
 
 The included workloads use fixed iteration counts and emit an `isotrace` JSON
-record with `work_units`, `work_elapsed_ms`, and throughput. Paired summaries
-prefer workload time when that record is present; generic commands fall back
-to process elapsed time, which includes startup and setup. The memory workload
-copies between separate buffers. These workload metrics are not GPU-overlap
-proof: process overlap and aggregate utilization remain indirect evidence.
+record with `work_units`, `work_units_kind`, `work_elapsed_ms`, throughput, and
+work-window timestamps. FLOPs, bytes transferred, mixed iterations, and CPU
+steps are distinct units; compare throughput only within the same unit kind.
+Paired summaries use workload time only when both sides have matching valid
+metrics, otherwise they use process elapsed time measured with the same polling
+cadence. The memory workload copies between separate buffers. The GPU workload
+fails when CUDA is unavailable instead of silently switching to CPU. Set
+`requires_gpu` to `true` to exclude non-CUDA, mismatched, or <80% victim work
+window coverage pairs from GPU summaries.
+
+These measurements still do not prove GPU kernel overlap or verify MIG/MPS
+configuration. `overlap_ms` is process overlap; work-window coverage is a
+stronger timing check, but is not proof that kernels executed concurrently.
+`telemetry_device_index` selects the physical `nvidia-smi`/NVML index. Telemetry
+is aggregate for that GPU and does not identify a MIG slice; on MIG systems it
+must not be read as per-instance usage. The synthetic CPU example pins both
+processes to the first CPU in their allowed set as a simple CPU positive
+control; it does not support GPU contention claims. Other CPU interference
+studies should record and control placement explicitly.
 
 Results are JSON Lines and retain schema version, run and pair IDs, condition
 order, command, latency, exit status, bounded output tails, environment basics,
-and telemetry. Output streams go to temporary files. The summary reports failed
+and telemetry. Output streams go to temporary files. Each completed observation
+is flushed to the output JSONL, and later runs append instead of replacing it.
+The summary reports failed
 pairs separately and suppresses bootstrap intervals below 10 successful pairs;
 p95 is withheld below 100 observations. These are pilot statistics, not a power
 analysis. Treat outputs as
@@ -139,6 +159,11 @@ opens a new Lacuna MCP session, exposes repository listing/reading/search and
 read-only Git inspection, then calls OrcaRouter's free DeepSeek V4.1 Flash route
 (`deepseek/deepseek-v4.1-flash-free`) through its OpenAI-compatible endpoint. It
 does not reuse chat history or modify project files.
+
+Repository snippets returned by the local tools are sent to OrcaRouter for
+review, and Lacuna is queried for related work. Common credential patterns are
+redacted, but this is best-effort; do not run it on code you cannot share with
+those services.
 
 ```bash
 uv run --with-requirements tools/requirements-review.txt \

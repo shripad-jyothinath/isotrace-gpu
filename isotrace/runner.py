@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import random
@@ -30,6 +31,8 @@ class Experiment:
     sampling_interval_ms: int = 100
     seed: int = 0
     timeout_seconds: int = 600
+    requires_gpu: bool = False
+    telemetry_device_index: int = 0
 
     @classmethod
     def from_mapping(cls, value: dict[str, Any]) -> "Experiment":
@@ -44,11 +47,17 @@ class Experiment:
             raise ValueError("experiment.contender must be a non-empty list of strings")
         interval = value.get("sampling_interval_ms", 100)
         seed, timeout = value.get("seed", 0), value.get("timeout_seconds", 600)
+        requires_gpu = value.get("requires_gpu", False)
+        telemetry_device_index = value.get("telemetry_device_index", 0)
         if not isinstance(interval, int) or interval < 20:
             raise ValueError("sampling_interval_ms must be an integer >= 20")
         if not isinstance(seed, int) or not isinstance(timeout, int) or timeout < 1:
             raise ValueError("seed must be an integer and timeout_seconds must be >= 1")
-        return cls(str(value.get("name", "unnamed")), str(value.get("mode", "researcher-reported")), command, repetitions, warmups, contender, interval, seed, timeout)
+        if not isinstance(requires_gpu, bool):
+            raise ValueError("requires_gpu must be a boolean")
+        if not isinstance(telemetry_device_index, int) or telemetry_device_index < 0:
+            raise ValueError("telemetry_device_index must be a non-negative integer")
+        return cls(str(value.get("name", "unnamed")), str(value.get("mode", "researcher-reported")), command, repetitions, warmups, contender, interval, seed, timeout, requires_gpu, telemetry_device_index)
 
 
 def load_experiment(path: Path) -> Experiment:
@@ -62,9 +71,15 @@ def load_experiment(path: Path) -> Experiment:
 
 
 def _environment() -> dict[str, object]:
+    try:
+        cpu_affinity = sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpu_affinity = None
     return {
         "platform": platform.platform(),
         "python": platform.python_version(),
+        "cpu_count": os.cpu_count(),
+        "cpu_affinity": cpu_affinity,
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
     }
 
@@ -76,58 +91,111 @@ def _tail(handle: BinaryIO, limit: int = 1000) -> str:
     return handle.read(limit).decode("utf-8", errors="replace")
 
 
-def _stop_process(process: subprocess.Popen[bytes]) -> None:
+def _stop_process(process: subprocess.Popen[bytes]) -> bool:
     if process.poll() is not None:
-        return
+        return True
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    process.wait()
-
-
-def _workload_metrics(output_tail: str) -> dict[str, object]:
-    for line in reversed(output_tail.splitlines()):
+    except PermissionError:
         try:
-            payload = json.loads(line)
-        except json.JSONDecodeError:
+            process.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        process.wait(timeout=5)
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def _poll_until_exit(process: subprocess.Popen[bytes], started: float, timeout_seconds: int) -> tuple[int, float, bool, bool]:
+    """Poll at the shared cadence used by baseline and co-run measurements."""
+    deadline = started + timeout_seconds
+    while True:
+        return_code = process.poll()
+        observed = time.perf_counter()
+        if return_code is not None:
+            return return_code, observed, False, True
+        if observed >= deadline:
+            stopped = _stop_process(process)
+            return 124, time.perf_counter(), True, stopped
+        time.sleep(0.005)
+
+
+def _workload_metrics_file(handle: BinaryIO) -> dict[str, object]:
+    """Find a metrics JSON line anywhere in the temporary output without loading it all."""
+    handle.seek(0)
+    found: dict[str, object] = {}
+    while True:
+        line = handle.readline(65536)
+        if not line:
+            break
+        if len(line) >= 65536 and not line.endswith(b"\n"):
+            while line and not line.endswith(b"\n"):
+                line = handle.readline(65536)
+            continue
+        try:
+            payload = json.loads(line.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
             continue
         metrics = payload.get("isotrace") if isinstance(payload, dict) else None
         if isinstance(metrics, dict):
-            return {key: metrics[key] for key in ("work_units", "work_elapsed_ms", "throughput") if key in metrics}
-    return {}
+            allowed = (
+                "work_units", "work_units_kind", "work_elapsed_ms", "throughput",
+                "device", "execution_backend", "cpu_affinity", "work_started_monotonic_ms", "work_ended_monotonic_ms",
+            )
+            found = {key: metrics[key] for key in allowed if key in metrics}
+    return found
+
+
+def _metric_window(metrics: dict[str, object]) -> list[float] | None:
+    start, end = metrics.get("work_started_monotonic_ms"), metrics.get("work_ended_monotonic_ms")
+    if (isinstance(start, (int, float)) and isinstance(end, (int, float))
+            and math.isfinite(float(start)) and math.isfinite(float(end)) and end > start):
+        return [float(start), float(end)]
+    return None
+
+
+def _work_coverage(victim: dict[str, object], contender: dict[str, object]) -> float | None:
+    victim_window, contender_window = _metric_window(victim), _metric_window(contender)
+    if victim_window is None or contender_window is None:
+        return None
+    duration = victim_window[1] - victim_window[0]
+    overlap = max(0.0, min(victim_window[1], contender_window[1]) - max(victim_window[0], contender_window[0]))
+    return overlap / duration
 
 
 def _run_single(experiment: Experiment, iteration: int, warmup: bool, pair_id: str) -> dict[str, object]:
-    before = sample_gpu()
+    before = sample_gpu(experiment.telemetry_device_index)
     started_at = datetime.now(timezone.utc).isoformat()
     started = time.perf_counter()
     timed_out = False
     with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
         try:
             process = subprocess.Popen(experiment.command, stdout=out_file, stderr=err_file, start_new_session=True)
-            try:
-                return_code = process.wait(timeout=experiment.timeout_seconds)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _stop_process(process)
-                return_code = 124
+            return_code, ended, timed_out, cleanup_succeeded = _poll_until_exit(process, started, experiment.timeout_seconds)
             stdout, stderr = _tail(out_file), _tail(err_file)
-        except OSError as exc:
+            metrics = _workload_metrics_file(out_file)
+        except (OSError, ValueError) as exc:
             elapsed, return_code = (time.perf_counter() - started) * 1000, 127
             stdout, stderr = "", str(exc)
+            metrics = {}
         else:
-            elapsed = (time.perf_counter() - started) * 1000
-    metrics = _workload_metrics(stdout)
+            elapsed = (ended - started) * 1000
     return {
         "schema_version": 1, "run_id": str(uuid.uuid4()), "pair_id": pair_id,
         "experiment": experiment.name, "mode": experiment.mode, "condition": "baseline",
         "iteration": iteration, "warmup": warmup, "condition_order": "baseline-first",
         "command": experiment.command, "started_at_utc": started_at,
+        "contender_command": experiment.contender,
+        "telemetry_device_index": experiment.telemetry_device_index,
         "elapsed_ms": round(elapsed, 3), "return_code": return_code, "timed_out": timed_out,
-        "seed": experiment.seed, **metrics,
+        "seed": experiment.seed, "requires_gpu": experiment.requires_gpu,
+        "cleanup_succeeded": locals().get("cleanup_succeeded", True), **metrics,
         "stdout_tail": stdout, "stderr_tail": stderr,
-        "telemetry_before": before, "telemetry_after": sample_gpu(), "telemetry_samples": [],
+        "telemetry_before": before, "telemetry_after": sample_gpu(experiment.telemetry_device_index), "telemetry_samples": [],
         "telemetry_backend": "snapshot-nvidia-smi" if before is not None else "unavailable", "environment": _environment(),
         "isolation_mode_verified": False,
     }
@@ -135,7 +203,7 @@ def _run_single(experiment: Experiment, iteration: int, warmup: bool, pair_id: s
 
 def _run_concurrent(experiment: Experiment, iteration: int, warmup: bool, pair_id: str, order: str) -> dict[str, object]:
     assert experiment.contender is not None
-    sampler = GpuSampler(experiment.sampling_interval_ms / 1000)
+    sampler = GpuSampler(experiment.sampling_interval_ms / 1000, device_index=experiment.telemetry_device_index)
     with tempfile.TemporaryFile() as victim_out, tempfile.TemporaryFile() as victim_err, tempfile.TemporaryFile() as contender_out, tempfile.TemporaryFile() as contender_err:
         victim = contender = None
         starts: dict[str, float] = {}
@@ -146,9 +214,8 @@ def _run_concurrent(experiment: Experiment, iteration: int, warmup: bool, pair_i
         errors: list[str] = []
         try:
             sampler.start()
-            first_command, second_command = (experiment.contender, experiment.command) if order == "contender-first" else (experiment.command, experiment.contender)
-            for role, command in (("contender" if first_command is experiment.contender else "victim", first_command),
-                                  ("contender" if second_command is experiment.contender else "victim", second_command)):
+            launch_plan = (("contender", experiment.contender), ("victim", experiment.command)) if order == "contender-first" else (("victim", experiment.command), ("contender", experiment.contender))
+            for role, command in launch_plan:
                 starts[role] = time.perf_counter()
                 starts_utc[role] = datetime.now(timezone.utc).isoformat()
                 proc = subprocess.Popen(
@@ -169,22 +236,27 @@ def _run_concurrent(experiment: Experiment, iteration: int, warmup: bool, pair_i
                     if role in ends:
                         continue
                     return_code = proc.poll()
+                    observed = time.perf_counter()
                     if return_code is not None:
-                        ends[role], codes[role] = now, return_code
-                    elif now >= deadlines[role]:
-                        _stop_process(proc)
+                        ends[role], codes[role] = observed, return_code
+                    elif observed >= deadlines[role]:
+                        stopped = _stop_process(proc)
                         ends[role], codes[role] = time.perf_counter(), 124
                         timeouts.add(role)
+                        if not stopped:
+                            errors.append(f"{role} process did not exit after kill timeout")
                 if len(ends) < len(processes):
                     time.sleep(0.005)
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             errors.append(str(exc))
             for role, proc in (("victim", victim), ("contender", contender)):
                 if proc is None:
                     continue
                 if proc.poll() is None:
-                    _stop_process(proc)
+                    stopped = _stop_process(proc)
                     timeouts.add(role)
+                    if not stopped:
+                        errors.append(f"{role} process did not exit after kill timeout")
                 ends.setdefault(role, time.perf_counter())
                 codes[role] = proc.returncode if proc.returncode is not None else 127
         finally:
@@ -198,13 +270,14 @@ def _run_concurrent(experiment: Experiment, iteration: int, warmup: bool, pair_i
         contender_elapsed = max(0.0, (ends["contender"] - starts["contender"]) * 1000)
         victim_stdout, victim_stderr = _tail(victim_out), _tail(victim_err)
         contender_stdout, contender_stderr = _tail(contender_out), _tail(contender_err)
-        victim_metrics = _workload_metrics(victim_stdout)
-        contender_metrics = _workload_metrics(contender_stdout)
+        victim_metrics = _workload_metrics_file(victim_out)
+        contender_metrics = _workload_metrics_file(contender_out)
         return {
             "schema_version": 1, "run_id": str(uuid.uuid4()), "pair_id": pair_id,
             "experiment": experiment.name, "mode": experiment.mode, "condition": "concurrent",
             "iteration": iteration, "warmup": warmup, "condition_order": order,
             "command": experiment.command, "contender_command": experiment.contender,
+            "telemetry_device_index": experiment.telemetry_device_index,
             "victim_started_at_utc": starts_utc.get("victim"),
             "contender_started_at_utc": starts_utc.get("contender"),
             "victim_window_monotonic_ms": [round(starts["victim"] * 1000, 3), round(ends["victim"] * 1000, 3)],
@@ -214,20 +287,32 @@ def _run_concurrent(experiment: Experiment, iteration: int, warmup: bool, pair_i
             "contender_elapsed_ms": round(contender_elapsed, 3), "contender_return_code": codes["contender"],
             "timed_out": bool(timeouts), "victim_timed_out": "victim" in timeouts,
             "contender_timed_out": "contender" in timeouts, "error": "; ".join(errors) or None,
-            "seed": experiment.seed, **victim_metrics,
+            "seed": experiment.seed, "requires_gpu": experiment.requires_gpu,
+            "cleanup_succeeded": not any("did not exit" in error for error in errors), **victim_metrics,
             "stdout_tail": victim_stdout, "stderr_tail": victim_stderr,
             "contender_stdout_tail": contender_stdout, "contender_stderr_tail": contender_stderr,
             "contender_workload_metrics": contender_metrics,
+            "victim_work_window_monotonic_ms": _metric_window(victim_metrics),
+            "contender_work_window_monotonic_ms": _metric_window(contender_metrics),
+            "victim_work_coverage": _work_coverage(victim_metrics, contender_metrics),
             "telemetry_samples": sampler.samples, "telemetry_backend": sampler.backend,
+            "sampler_started_monotonic_ms": sampler.started_monotonic_ms,
             "sampling_interval_ms": experiment.sampling_interval_ms, "environment": _environment(),
             "isolation_mode_verified": False,
         }
 
 
 def run_experiment(experiment: Experiment, output_path: Path) -> list[dict[str, object]]:
-    """Run paired conditions in seeded randomized order and write JSONL."""
+    """Run paired conditions, appending and flushing each observation to JSONL."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, object]] = []
+
+    def persist(row: dict[str, object]) -> None:
+        records.append(row)
+        with output_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+            handle.flush()
+
     rng = random.Random(experiment.seed)
     for iteration in range(experiment.warmups + experiment.repetitions):
         warmup = iteration < experiment.warmups
@@ -242,12 +327,9 @@ def run_experiment(experiment: Experiment, output_path: Path) -> list[dict[str, 
                 row = _run_single(experiment, index, warmup, pair_id) if condition == "baseline" else _run_concurrent(experiment, index, warmup, pair_id, rng.choice(["victim-first", "contender-first"]))
                 row["condition_order"] = order
                 if not warmup:
-                    records.append(row)
+                    persist(row)
         else:
             row = _run_single(experiment, index, warmup, pair_id)
             if not warmup:
-                records.append(row)
-    with output_path.open("w", encoding="utf-8") as handle:
-        for record in records:
-            handle.write(json.dumps(record, sort_keys=True) + "\n")
+                persist(row)
     return records

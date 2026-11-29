@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
@@ -26,7 +27,8 @@ def inside_root(root: Path, relative: str) -> Path:
     parts = Path(relative).parts
     if any(part == ".git" for part in parts):
         raise ValueError("refusing to read Git metadata")
-    if any(part.startswith(".env") or any(term in part.lower() for term in ("secret", "credential", "token")) for part in parts):
+    blocked_names = {".netrc", "id_rsa", "id_ed25519", "credentials", "secrets"}
+    if any(part.lower().startswith(".env") or part.lower() in blocked_names or part.lower().endswith((".pem", ".key", ".p12", ".pfx")) for part in parts):
         raise ValueError("refusing to read a likely secret/credential file")
     candidate = (root / relative).resolve()
     if candidate != root and root not in candidate.parents:
@@ -40,9 +42,22 @@ def inside_root(root: Path, relative: str) -> Path:
     return candidate
 
 
+def _redact_secrets(text: str) -> str:
+    patterns = (
+        (r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", "[REDACTED PRIVATE KEY]", re.DOTALL),
+        (r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s\"'<>]+", r"\1[REDACTED]", 0),
+        (r"(?i)((?:[A-Za-z0-9_-]+_)?(?:api[_-]?key|access[_-]?token|token|secret|password|credential|private[_-]?key)(?:_[A-Za-z0-9_-]+)?\s*[:=]\s*)[^\s,;\"']+", r"\1[REDACTED]", 0),
+        (r"\bsk-[A-Za-z0-9_-]{20,}\b", "[REDACTED API KEY]", 0),
+        (r"\bAKIA[0-9A-Z]{16}\b", "[REDACTED AWS KEY]", 0),
+    )
+    for pattern, replacement, flags in patterns:
+        text = re.sub(pattern, replacement, text, flags=flags)
+    return text
+
+
 def _git_env() -> dict[str, str]:
     env = os.environ.copy()
-    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"})
+    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"})
     return env
 
 
@@ -67,15 +82,17 @@ def execute_local(name: str, args: dict[str, Any], root: Path) -> str:
     if name == "read_file":
         path = inside_root(root, str(args["path"]))
         with path.open("r", encoding="utf-8") as handle:
-            return handle.read(60001)[:60000]
+            return _redact_secrets(handle.read(60001)[:60000])
     if name == "search_text":
         query = str(args["query"])
-        cmd = ["rg", "-n", "--max-count", "40", "--glob", "!.git/**", "--glob", "!.env*", "--glob", "!*secret*", "--glob", "!*credential*", "--glob", "!*token*"]
+        cmd = ["rg", "--no-config", "-n", "--max-count", "40", "--glob", "!.git/**", "--glob", "!.env*", "--glob", "!*secret*", "--glob", "!*credential*", "--glob", "!*.pem", "--glob", "!*.key", "--glob", "!.netrc", "--glob", "!id_rsa", "--glob", "!id_ed25519"]
         if args.get("glob"):
             cmd.extend(["--glob", str(args["glob"])])
         cmd.extend(["--", query, "."])
-        result = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=False, timeout=20)
-        return (result.stdout or result.stderr)[:12000]
+        search_env = os.environ.copy()
+        search_env.pop("RIPGREP_CONFIG_PATH", None)
+        result = subprocess.run(cmd, cwd=root, env=search_env, capture_output=True, text=True, check=False, timeout=20)
+        return _redact_secrets(result.stdout or result.stderr)[:12000]
     if name == "git_inspect":
         action = args["action"]
         commands = {"status": ("status", "--short"), "log": ("log", "-8", "--oneline", "--decorate"), "diff": ("diff", "--stat")}
@@ -96,7 +113,7 @@ def api_post(api_key: str, payload: dict[str, Any], api_url: str) -> dict[str, A
             return json.loads(response.read())
     except urllib.error.HTTPError as exc:
         # Do not include request headers or credential-bearing objects in errors.
-        detail = exc.read(4000).decode("utf-8", errors="replace")
+        detail = _redact_secrets(exc.read(4000).decode("utf-8", errors="replace"))
         raise RuntimeError(f"OrcaRouter API returned HTTP {exc.code}: {detail}") from None
 
 

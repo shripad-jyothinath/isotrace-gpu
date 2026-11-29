@@ -12,7 +12,7 @@ import time
 from datetime import datetime, timezone
 
 
-def sample_gpu() -> dict[str, object] | None:
+def sample_gpu(device_index: int = 0) -> dict[str, object] | None:
     """Return aggregate GPU state, or ``None`` when NVIDIA tooling is absent.
 
     This deliberately collects no process identifiers, command lines, memory
@@ -26,7 +26,7 @@ def sample_gpu() -> dict[str, object] | None:
     try:
         output = subprocess.check_output(command, text=True, stderr=subprocess.DEVNULL, timeout=5)
         rows = list(csv.reader(io.StringIO(output)))
-        row = next((row for row in rows if row and row[0].strip() == "0"), None)
+        row = next((row for row in rows if row and row[0].strip() == str(device_index)), None)
         if row is None or len(row) != 7:
             return None
     except (OSError, subprocess.SubprocessError, csv.Error, ValueError):
@@ -79,10 +79,14 @@ class GpuSampler:
         self._thread = threading.Thread(target=self._sample_loop, daemon=True)
         self._thread.start()
 
+    @property
+    def started_monotonic_ms(self) -> float | None:
+        return self._started_at * 1000 if self._started_at else None
+
     def stop(self) -> None:
         self._stop.set()
         if self._thread is not None:
-            self._thread.join()
+            self._thread.join(timeout=max(1.0, self.interval_seconds * 3))
         if self._nvml is not None and (self._thread is None or not self._thread.is_alive()):
             try:
                 self._nvml.nvmlShutdown()
@@ -99,13 +103,14 @@ class GpuSampler:
             try:
                 utilization = self._nvml.nvmlDeviceGetUtilizationRates(handle)
                 memory = self._nvml.nvmlDeviceGetMemoryInfo(handle)
+                power_milliwatts = self._optional_call("nvmlDeviceGetPowerUsage", handle)
                 self.samples.append({
                     "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                     "elapsed_monotonic_ms": round((time.perf_counter() - self._started_at) * 1000, 3),
                     "gpu_utilization_pct": utilization.gpu,
                     "memory_utilization_pct": utilization.memory,
-                    "memory_used_bytes": memory.used,
-                    "power_milliwatts": self._optional_call("nvmlDeviceGetPowerUsage", handle),
+                    "memory_used_mib": round(memory.used / (1024 * 1024), 3),
+                    "power_watts": power_milliwatts / 1000 if power_milliwatts is not None else None,
                     "temperature_c": self._optional_call("nvmlDeviceGetTemperature", handle, self._nvml.NVML_TEMPERATURE_GPU),
                 })
             except Exception:

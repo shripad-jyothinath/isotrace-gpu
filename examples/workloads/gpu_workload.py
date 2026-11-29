@@ -19,42 +19,50 @@ def main() -> None:
         parser.error("--iterations must be >= 1")
     try:
         import torch
-
-        has_cuda = torch.cuda.is_available() and "cuda" in args.device
-        device = torch.device(args.device if has_cuda else "cpu")
-        if args.mode in ("gemm", "hybrid"):
-            a = torch.randn(args.tensor_dim, args.tensor_dim, device=device, dtype=torch.float32)
-            b = torch.randn(args.tensor_dim, args.tensor_dim, device=device, dtype=torch.float32)
-        if args.mode in ("memory", "hybrid"):
-            buf_size = 64 * 1024 * 1024  # 64M floats = 256MB
-            src = torch.empty(buf_size, device=device, dtype=torch.float32)
-            dst = torch.empty_like(src)
-            src.fill_(1.0)
-        if has_cuda:
-            torch.cuda.synchronize(device)
-        started = time.perf_counter()
-        for _ in range(args.iterations):
-            if args.mode == "gemm":
-                _ = torch.matmul(a, b)
-            elif args.mode == "memory":
-                dst.copy_(src)
-            elif args.mode == "hybrid":
-                _ = torch.matmul(a, b)
-                dst.copy_(src)
-        if has_cuda:
-            torch.cuda.synchronize(device)
-        elapsed_ms = (time.perf_counter() - started) * 1000
-        units = args.iterations * (2 * args.tensor_dim ** 3 if args.mode == "gemm" else 1)
-        print(json.dumps({"isotrace": {"work_units": units, "work_elapsed_ms": round(elapsed_ms, 3), "throughput": units / (elapsed_ms / 1000)}, "device": str(device), "mode": args.mode}))
-    except ImportError:
-        print("PyTorch not installed; running fixed-work synthetic fallback.")
-        started = time.perf_counter()
-        val = 0
-        for _ in range(args.iterations * 100_000):
-            val = (val * 1664525 + 1013904223) & 0xFFFFFFFF
-        elapsed_ms = (time.perf_counter() - started) * 1000
-        units = args.iterations * 100_000
-        print(json.dumps({"isotrace": {"work_units": units, "work_elapsed_ms": round(elapsed_ms, 3), "throughput": units / (elapsed_ms / 1000)}, "fallback_value": val}))
+    except ImportError as exc:
+        parser.error(f"PyTorch is required for this workload: {exc}")
+    try:
+        device = torch.device(args.device)
+    except (RuntimeError, ValueError) as exc:
+        parser.error(f"invalid --device: {exc}")
+    has_cuda = device.type == "cuda"
+    if has_cuda and not torch.cuda.is_available():
+        parser.error("CUDA was requested but is unavailable; refusing to report a CPU run as GPU work")
+    if args.mode in ("gemm", "hybrid"):
+        a = torch.randn(args.tensor_dim, args.tensor_dim, device=device, dtype=torch.float32)
+        b = torch.randn(args.tensor_dim, args.tensor_dim, device=device, dtype=torch.float32)
+    if args.mode in ("memory", "hybrid"):
+        buf_size = 64 * 1024 * 1024  # 64M floats = 256MB
+        src = torch.empty(buf_size, device=device, dtype=torch.float32)
+        dst = torch.empty_like(src)
+        src.fill_(1.0)
+    if has_cuda:
+        torch.cuda.synchronize(device)
+    started = time.perf_counter()
+    for _ in range(args.iterations):
+        if args.mode == "gemm":
+            _ = torch.matmul(a, b)
+        elif args.mode == "memory":
+            dst.copy_(src)
+        else:
+            _ = torch.matmul(a, b)
+            dst.copy_(src)
+    if has_cuda:
+        torch.cuda.synchronize(device)
+    ended = time.perf_counter()
+    elapsed_ms = (ended - started) * 1000
+    if args.mode == "gemm":
+        units, unit_kind = args.iterations * 2 * args.tensor_dim ** 3, "flops"
+    elif args.mode == "memory":
+        units, unit_kind = args.iterations * 2 * buf_size * 4, "bytes_transferred"
+    else:
+        units, unit_kind = args.iterations, "mixed_iterations"
+    print(json.dumps({"isotrace": {
+        "work_units": units, "work_units_kind": unit_kind,
+        "work_elapsed_ms": round(elapsed_ms, 3), "throughput": units / (elapsed_ms / 1000),
+        "work_started_monotonic_ms": started * 1000, "work_ended_monotonic_ms": ended * 1000,
+        "device": str(device), "execution_backend": "cuda" if has_cuda else "cpu",
+    }, "mode": args.mode}))
 
 
 if __name__ == "__main__":

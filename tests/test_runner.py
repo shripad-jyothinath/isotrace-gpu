@@ -1,8 +1,10 @@
 import json
 import sys
+import tempfile
 import time
 
-from isotrace.runner import Experiment, _run_concurrent, load_experiment, run_experiment
+from isotrace.report import load_records, paired_slowdown
+from isotrace.runner import Experiment, _run_concurrent, _run_single, _workload_metrics_file, load_experiment, run_experiment
 
 
 def test_load_and_run_safe_experiment(tmp_path) -> None:
@@ -13,6 +15,8 @@ def test_load_and_run_safe_experiment(tmp_path) -> None:
     records = run_experiment(experiment, output)
     assert records[0]["return_code"] == 0
     assert output.exists()
+    run_experiment(experiment, output)
+    assert len(load_records(output)) == 2
 
 
 def test_rejects_empty_command() -> None:
@@ -55,3 +59,35 @@ def test_contender_timeout_preserves_completed_victim_duration() -> None:
     assert record["contender_timed_out"] is True
     assert record["timed_out"] is True
     assert time.perf_counter() - started < 2
+
+
+def test_generic_null_contender_uses_matched_polling(tmp_path) -> None:
+    experiment = Experiment(
+        name="null-timing", mode="test",
+        command=[sys.executable, "-c", "import time; time.sleep(.02)"],
+        contender=[sys.executable, "-c", "import time; time.sleep(.06)"],
+        repetitions=30, warmups=0, timeout_seconds=2,
+    )
+    records = run_experiment(experiment, tmp_path / "null.jsonl")
+    result = next(iter(paired_slowdown(records).values()))
+    assert result["bootstrap_95ci_low"] is not None
+    assert result["bootstrap_95ci_low"] <= 1.0 <= result["bootstrap_95ci_high"]
+
+
+def test_metrics_are_found_even_with_later_progress_output() -> None:
+    with tempfile.TemporaryFile() as output:
+        output.write(b'{"isotrace":{"work_units":10,"work_units_kind":"steps","work_elapsed_ms":2.5}}\n')
+        output.write(b"progress " + b"x" * 3000 + b"\n")
+        assert _workload_metrics_file(output)["work_elapsed_ms"] == 2.5
+
+
+def test_cpu_example_records_the_pinned_affinity() -> None:
+    experiment = Experiment(
+        name="pinned-cpu", mode="cpu",
+        command=[sys.executable, "examples/workloads/synthetic.py", "--iterations", "100", "--pin-to-first-allowed-cpu"],
+        repetitions=1, warmups=0,
+    )
+    record = _run_single(experiment, 0, False, "cpu-pair")
+    assert record["return_code"] == 0
+    assert record["execution_backend"] == "cpu"
+    assert isinstance(record["cpu_affinity"], list) and len(record["cpu_affinity"]) == 1
