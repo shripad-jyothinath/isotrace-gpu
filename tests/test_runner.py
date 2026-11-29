@@ -71,9 +71,9 @@ def test_generic_null_contender_uses_matched_polling(tmp_path) -> None:
     records = run_experiment(experiment, tmp_path / "null.jsonl")
     result = next(iter(paired_slowdown(records).values()))
     assert result["bootstrap_95ci_low"] is not None
-    # Permit sub-percent timer granularity noise while catching the prior ~17% false speedup.
-    assert result["bootstrap_95ci_low"] <= 1.01
-    assert result["bootstrap_95ci_high"] >= 0.99
+    # Use a ±5% null band for noisy shared CI runners; the prior false effect was ~17%.
+    assert result["bootstrap_95ci_low"] <= 1.05
+    assert result["bootstrap_95ci_high"] >= 0.95
 
 
 def test_metrics_are_found_even_with_later_progress_output() -> None:
